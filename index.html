@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Production Accelerator (Multi) - Fixed Labels & Dates</title>
+  <style>
+    :root{
+      --bg:#0b0f1a;
+      --panel:#121826;
+      --text:#e5e7eb;
+      --muted:#9ca3af;
+      --accent:#5eead4;
+      color-scheme: dark;
+    }
+    body{margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:var(--bg);color:var(--text);}  
+    html{background:var(--bg);}  
+    ::placeholder{color:var(--muted);}   
+    .wrap{max-width:1560px;margin:24px auto;padding:24px;}
+    .board{display:grid;grid-template-columns:repeat(3,minmax(360px,1fr));gap:1mm}
+    @media (max-width: 1180px){.board{grid-template-columns:1fr 1fr}}
+    @media (max-width: 780px){.board{grid-template-columns:1fr}}
+    .card{background:var(--panel);border-radius:20px;box-shadow:0 8px 30px rgba(0,0,0,.5);padding:18px;position:relative}
+    .client{display:flex;gap:8px;align-items:center;margin:4px 0 8px}
+    .client label{color:var(--muted);font-size:14px}
+    .client input{flex:0 0 80px;width:80px;border-radius:10px;border:1px solid #374151;background:#1f2937;color:var(--text);padding:8px;font-size:14px}
+    button{background:#2563eb;color:#fff;border:none;border-radius:12px;padding:8px 12px;font-weight:600;cursor:pointer}
+    button.ghost{background:transparent;border:1px solid #475569;color:var(--text)}
+    .title{position:absolute;top:10px;right:14px;color:var(--muted);font-size:12px}
+    svg text tspan{display:block}
+    .overlay{position:absolute;inset:0;z-index:2;pointer-events:none}
+    .overlay input{position:absolute;pointer-events:auto}
+    .date-pill{width:64px;height:20px;background:#1f2937;border:1px solid #475569;border-radius:8px;color:#f9fafb;font-size:12px;padding:2px 4px;box-sizing:border-box;position:absolute;cursor:move;}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="board" class="board"></div>
+  </div>
+
+  <script>
+    // ===== util =====
+    const TAU = Math.PI * 2;
+    function ns(tag){return document.createElementNS('http://www.w3.org/2000/svg', tag);}    
+    function arcPath(cx,cy,rInner,rOuter,a0,a1){
+      const sweep=((a1-a0)%TAU+TAU)%TAU; const large = sweep>Math.PI?1:0;
+      const x0o=cx+rOuter*Math.cos(a0), y0o=cy+rOuter*Math.sin(a0);
+      const x1o=cx+rOuter*Math.cos(a1), y1o=cy+rOuter*Math.sin(a1);
+      const x1i=cx+rInner*Math.cos(a1), y1i=cy+rInner*Math.sin(a1);
+      const x0i=cx+rInner*Math.cos(a0), y0i=cy+rInner*Math.sin(a0);
+      return [
+        `M ${x0o} ${y0o}`,
+        `A ${rOuter} ${rOuter} 0 ${large} 1 ${x1o} ${y1o}`,
+        `L ${x1i} ${y1i}`,
+        `A ${rInner} ${rInner} 0 ${large} 0 ${x0i} ${y0i}`,
+        'Z'
+      ].join(' ');
+    }
+
+    // ===== data =====
+    const DEFAULT_STEPS = [
+      {label:'Heights bay',days:3},
+      {label:'Cladding',days:3},
+      {label:'Glue Cure',days:15},
+      {label:'Cut cadd + Roof',days:3},
+      {label:'True lines',days:3},
+      {label:'Body armour',days:10},
+      {label:'Internal Accessories',days:5},
+      {label:'Delivery',days:1}
+    ];
+    const COLORS = Array(8).fill('#22c55e');
+    const DATE_LABELS = new Set([
+      'Heights bay','Cladding','Glue Cure','Cut cadd + Roof','True lines','Body armour','Internal Accessories'
+    ]);
+
+    // ===== class =====
+    class Accelerator{
+      constructor(rootEl, steps, key){
+        this.root = rootEl;
+        this.key = key;
+        this.steps = steps.map(s => ({...s, late:false}));
+        this.total = this.steps.reduce((a,b)=>a+b.days,0);
+        this.currentDay = 0;
+        try{
+          this.boundaryPos = JSON.parse(localStorage.getItem('datePos_'+key) || '[]');
+        }catch{
+          this.boundaryPos = [];
+        }
+        this.dateInputs = [];
+        this.boundaryEnds = [];
+        this.build();
+        this.applyData();
+        window.addEventListener('resize',()=>this.drawConnectors());
+      }
+
+      build(){
+        this.root.innerHTML = `
+        <div class="card">
+          <div class="title">Accelerator #${this.key+1}</div>
+          <div class="client">
+            <label>Client:</label>
+            <input class="clientName" type="text" placeholder="Ex.: Bennett" />
+          </div>
+          <div class="svgWrap" style="position:relative;width:100%;margin:0 auto;">
+            <svg class="gauge" viewBox="0 0 800 330" width="100%" height="100%"></svg>
+            <div class="overlay"></div>
+          </div>
+          <div class="sliderWrap" style="width:100%;margin:6px auto 0;display:flex;gap:6px;justify-content:center">
+            <button class="ghost minus1">−1</button>
+            <button class="ghost plus1">+1</button>
+          </div>
+        </div>`;
+
+        this.svg = this.root.querySelector('svg.gauge');
+        this.overlay = this.root.querySelector('.overlay');
+        this.btnMinus = this.root.querySelector('.minus1');
+        this.btnPlus = this.root.querySelector('.plus1');
+
+        this.W = 800;
+        this.H = 330;
+        this.svg.setAttribute('viewBox',`0 0 ${this.W} ${this.H}`);
+        this.cx = this.W/2;
+        this.cy = this.H-5;
+        this.rOuter = 300;
+        this.rInner = 220;
+        this.startAngle = Math.PI;
+        this.endAngle   = Math.PI*2;
+
+        this.gDefs = ns('defs');
+        this.gBase = ns('g');
+        this.gSlices = ns('g');
+        this.gTicks = ns('g');
+        this.gLabels = ns('g');
+        this.gNeedle = ns('g');
+        this.gDividers = ns('g');
+        this.gConnectors = ns('g');
+        this.gLabels.style.pointerEvents = 'none';
+        this.svg.append(this.gDefs,this.gBase,this.gSlices,this.gTicks,this.gNeedle,this.gDividers,this.gConnectors,this.gLabels);
+
+        this.btnMinus.addEventListener('click',()=>this.setCurrentDay(this.currentDay-1));
+        this.btnPlus.addEventListener('click',()=>this.setCurrentDay(this.currentDay+1));
+      }
+
+      // helpers
+      overlayToSvg(px,py){
+        const bb = this.svg.getBoundingClientRect();
+        const sx = bb.width/this.W;
+        const sy = bb.height/this.H;
+        return {x:px/sx,y:py/sy};
+      }
+      clamp(v,min,max){return Math.max(min,Math.min(max,v));}
+
+      setCurrentDay(v){
+        const n = Number(v);
+        const clamped = Number.isFinite(n) ? Math.max(0, Math.min(this.total, n)) : 0;
+        this.currentDay = clamped;
+        this.drawNeedle();
+        return this.currentDay;
+      }
+
+      applyData(){
+        this.drawBase();
+        this.drawTicks();
+        this.drawSlices();
+        this.drawStepLabels();
+        this.drawNeedle();
+        this.drawDividers();
+      }
+
+      drawBase(){
+        this.gBase.innerHTML='';
+        const bg = ns('path');
+        bg.setAttribute('d', arcPath(this.cx,this.cy,this.rInner,this.rOuter,this.startAngle,this.endAngle));
+        bg.setAttribute('fill','#1f2937');
+        bg.setAttribute('stroke','#374151');
+        bg.setAttribute('stroke-width','1');
+        this.gBase.appendChild(bg);
+      }
+
+      drawTicks(){
+        this.gTicks.innerHTML='';
+        const ticks = Math.min(30, Math.max(10,this.total));
+        for(let i=0;i<=ticks;i++){
+          const t = i/ticks;
+          const a = this.startAngle + (this.endAngle-this.startAngle)*t;
+          const r1 = this.rInner-8;
+          const r2 = this.rInner-(i%5===0?20:12);
+          const l = ns('line');
+          l.setAttribute('x1',this.cx+r1*Math.cos(a));
+          l.setAttribute('y1',this.cy+r1*Math.sin(a));
+          l.setAttribute('x2',this.cx+r2*Math.cos(a));
+          l.setAttribute('y2',this.cy+r2*Math.sin(a));
+          l.setAttribute('stroke', i%5===0 ? '#9ca3af' : '#4b5563');
+          l.setAttribute('stroke-width', i%5===0 ? '2' : '1');
+          this.gTicks.appendChild(l);
+        }
+      }
+
+      drawStepLabels(){
+        this.gLabels.innerHTML='';
+        this.gDefs.innerHTML='';
+        let acc = 0;
+        const fs = 18.5;
+        const avgWidthFactor = 0.6;
+
+        this.steps.forEach((st,i)=>{
+          const a0 = this.startAngle + (this.endAngle-this.startAngle)*(acc/this.total);
+          const a1 = this.startAngle + (this.endAngle-this.startAngle)*((acc+st.days)/this.total);
+          acc += st.days;
+          const arcAngle = a1-a0;
+          const rText = this.rOuter+8;
+          const arcLen = rText * arcAngle;
+          const maxChars = Math.max(6, Math.floor(arcLen/(fs*avgWidthFactor)));
+
+          const id = `lblPath_${this.key}_${i}`;
+          const path = ns('path');
+          path.setAttribute('id',id);
+          path.setAttribute('d',`M ${this.cx+rText*Math.cos(a0)} ${this.cy+rText*Math.sin(a0)} A ${rText} ${rText} 0 ${((a1-a0)>Math.PI)?1:0} 1 ${this.cx+rText*Math.cos(a1)} ${this.cy+rText*Math.sin(a1)}`);
+          path.setAttribute('fill','none');
+          this.gDefs.appendChild(path);
+
+          const labelFull = String(st.label).trim();
+          let line1 = labelFull, line2 = null;
+          if(labelFull === 'Cut cadd + Roof'){
+            line1 = 'Cut cadd';
+            line2 = '+ Roof';
+          } else if(labelFull.length>maxChars){
+            const mid = labelFull.lastIndexOf(' ', Math.floor(labelFull.length/2));
+            if(mid>0){
+              line1 = labelFull.slice(0,mid).trim();
+              line2 = labelFull.slice(mid).trim();
+            }
+          }
+
+          const t = ns('text');
+          t.setAttribute('fill','#f9fafb');
+          t.setAttribute('font-size', String(fs));
+          t.setAttribute('font-weight','400');
+          t.setAttribute('paint-order','stroke');
+          t.setAttribute('stroke','#0b0f1a');
+          t.setAttribute('stroke-width','3');
+          t.setAttribute('stroke-linejoin','round');
+
+          const tp = ns('textPath');
+          tp.setAttributeNS('http://www.w3.org/1999/xlink','xlink:href',`#${id}`);
+          tp.setAttribute('startOffset','50%');
+          tp.setAttribute('text-anchor','middle');
+          if(line2){
+            tp.innerHTML = `<tspan x="0" dy="-6">${line1}</tspan><tspan x="0" dy="16">${line2}</tspan>`;
+          } else {
+            tp.textContent = line1;
+          }
+          t.appendChild(tp);
+          this.gLabels.appendChild(t);
+        });
+      }
+
+      drawSlices(){
+        this.gSlices.innerHTML='';
+        if(this.total<=0 || !this.steps.length) return;
+        let acc=0; let idx=0;
+        this.steps.forEach(step=>{
+          const a0 = this.startAngle + (this.endAngle-this.startAngle)*(acc/this.total); acc += step.days;
+          const a1 = this.startAngle + (this.endAngle-this.startAngle)*(acc/this.total);
+          const path = ns('path');
+          path.setAttribute('d', arcPath(this.cx,this.cy,this.rInner,this.rOuter,a0,a1));
+          const color = step.late ? '#ef4444' : COLORS[idx%COLORS.length];
+          path.setAttribute('fill',color);
+          path.setAttribute('opacity','0.95');
+          path.setAttribute('stroke','#0b1020');
+          path.setAttribute('stroke-width','1');
+          path.style.cursor = 'pointer';
+          path.addEventListener('click',()=>{ step.late = !step.late; this.drawSlices(); });
+          this.gSlices.appendChild(path);
+          idx++;
+        });
+      }
+
+      drawNeedle(){
+        this.gNeedle.innerHTML='';
+        const t = this.total===0 ? 0 : this.currentDay/this.total;
+        const a = this.startAngle + (this.endAngle-this.startAngle)*t;
+        const r = (this.rInner+this.rOuter)/2;
+        const x = this.cx+r*Math.cos(a);
+        const y = this.cy+r*Math.sin(a);
+        const line = ns('line');
+        line.setAttribute('x1',this.cx); line.setAttribute('y1',this.cy);
+        line.setAttribute('x2',x);      line.setAttribute('y2',y);
+        line.setAttribute('stroke','var(--accent)');
+        line.setAttribute('stroke-width','4');
+        this.gNeedle.appendChild(line);
+
+        const pin = ns('circle');
+        pin.setAttribute('cx',this.cx); pin.setAttribute('cy',this.cy);
+        pin.setAttribute('r',8);
+        pin.setAttribute('fill','#1f2937');
+        pin.setAttribute('stroke','var(--accent)');
+        pin.setAttribute('stroke-width','3');
+        this.gNeedle.appendChild(pin);
+
+        const label = ns('text');
+        label.setAttribute('x',this.cx);
+        label.setAttribute('y',this.cy-60);
+        label.setAttribute('text-anchor','middle');
+        label.setAttribute('fill','#f9fafb');
+        label.setAttribute('font-size','20');
+        label.setAttribute('font-weight','700');
+        label.textContent = `${this.currentDay.toFixed(1)} / ${this.total} days`;
+        this.gNeedle.appendChild(label);
+      }
+
+      // ===== dates + connectors =====
+      makeDraggable(el,idx,W=64,H=20){
+        let isDragging=false, startX, startY;
+        const move = (e)=>{
+          if(!isDragging) return;
+          el.style.left = (e.clientX-startX)+'px';
+          el.style.top  = (e.clientY-startY)+'px';
+          this.drawConnectors();
+        };
+        const stop = ()=>{
+          isDragging=false;
+          document.removeEventListener('mousemove',move);
+          document.removeEventListener('mouseup',stop);
+          const left = parseFloat(el.style.left)||0;
+          const top  = parseFloat(el.style.top)||0;
+          this.boundaryPos[idx] = {left,top};
+          try{ localStorage.setItem('datePos_'+this.key, JSON.stringify(this.boundaryPos)); }catch{}
+        };
+        el.addEventListener('mousedown',(e)=>{
+          isDragging=true;
+          startX=e.clientX-el.offsetLeft;
+          startY=e.clientY-el.offsetTop;
+          document.addEventListener('mousemove',move);
+          document.addEventListener('mouseup',stop);
+        });
+      }
+
+      drawDividers(){
+        this.gDividers.innerHTML='';
+        this.gConnectors.innerHTML='';
+        this.overlay.innerHTML='';
+        this.dateInputs = [];
+        this.boundaryEnds = [];
+
+        let acc=0;
+        const placeAt = (a,idx)=>{
+          const x1 = this.cx+this.rInner*Math.cos(a);
+          const y1 = this.cy+this.rInner*Math.sin(a);
+          const x2 = this.cx+this.rOuter*Math.cos(a);
+          const y2 = this.cy+this.rOuter*Math.sin(a);
+          const l = ns('line');
+          l.setAttribute('x1',x1); l.setAttribute('y1',y1);
+          l.setAttribute('x2',x2); l.setAttribute('y2',y2);
+          l.setAttribute('stroke','var(--accent)');
+          l.setAttribute('stroke-width','1');
+          this.gDividers.appendChild(l);
+          this.boundaryEnds[idx] = {x:x2,y:y2};
+
+          const PILL_W=64, PILL_H=20;
+          const inp = document.createElement('input');
+          inp.type='text';
+          inp.className='date-pill';
+          inp.placeholder='DD/MM';
+          inp.maxLength=5;
+          inp.setAttribute('inputmode','numeric');
+          inp.setAttribute('pattern','^\\d{1,2}/\\d{1,2}$');
+
+          const defLeft = this.cx + (this.rOuter+40)*Math.cos(a);
+          const defTop  = this.cy + (this.rOuter+40)*Math.sin(a);
+          const bb = this.overlay.getBoundingClientRect();
+          const oW = bb.width || 800;
+          const oH = bb.height || 330;
+          const M = 6;
+          const left = Math.max(M, Math.min(oW-PILL_W-M, defLeft));
+          const top  = Math.max(M, Math.min(oH-PILL_H-M, defTop));
+          const pos = this.boundaryPos[idx] || {left,top};
+          inp.style.left = pos.left+'px';
+          inp.style.top  = pos.top+'px';
+          inp.dataset.idx = idx;
+          this.overlay.appendChild(inp);
+          this.dateInputs[idx]=inp;
+          this.makeDraggable(inp,idx,PILL_W,PILL_H);
+        };
+
+        this.steps.forEach((st,i)=>{
+          acc += st.days; // boundary after this step
+          if(i < this.steps.length-1 && DATE_LABELS.has(st.label)){
+            const a = this.startAngle + (this.endAngle-this.startAngle)*(acc/this.total);
+            placeAt(a,i);
+          }
+        });
+
+        // no pill for Delivery end
+        this.drawConnectors();
+      }
+
+      drawConnectors(){
+        this.gConnectors.innerHTML='';
+        const PILL_W=64, PILL_H=20;
+        this.boundaryEnds.forEach((end,idx)=>{
+          const inp = this.dateInputs[idx];
+          if(!inp || !end) return;
+          const cx = (parseFloat(inp.style.left)||0) + PILL_W/2;
+          const cy = (parseFloat(inp.style.top)||0) + PILL_H/2;
+          const pt = this.overlayToSvg(cx,cy);
+          const ln = ns('line');
+          ln.setAttribute('x1',end.x);
+          ln.setAttribute('y1',end.y);
+          ln.setAttribute('x2',pt.x);
+          ln.setAttribute('y2',pt.y);
+          ln.setAttribute('stroke','#ffffff');
+          ln.setAttribute('stroke-width','2.5');
+          ln.setAttribute('stroke-dasharray','3 3');
+          this.gConnectors.appendChild(ln);
+        });
+      }
+    }
+
+    // ===== mount six accelerators =====
+    const board = document.getElementById('board');
+    const ACCEL_COUNT = 6;
+    const accelerators = [];
+    for(let i=0;i<ACCEL_COUNT;i++){
+      const cell = document.createElement('div');
+      board.appendChild(cell);
+      const acc = new Accelerator(cell,DEFAULT_STEPS,i);
+      accelerators.push(acc);
+    }
+
+    // ===== simple tests =====
+    (function runTests(){
+      const a = accelerators[0];
+      console.assert(typeof a.setCurrentDay==='function','setCurrentDay should exist');
+      console.assert(a.setCurrentDay(5)===5,'setCurrentDay should set to 5');
+      console.assert(a.setCurrentDay(-10)===0,'setCurrentDay clamps at 0');
+      console.assert(a.setCurrentDay(1e9)===a.total,'setCurrentDay clamps at total');
+    })();
+  </script>
+</body>
+</html>
